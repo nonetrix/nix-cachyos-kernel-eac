@@ -430,7 +430,7 @@ it while launching Fortnite once:
 
 ```bash
 mkdir -p ~/eac-setup
-( while :; do cp -a /tmp/EasyAntiCheat_EOS_Setup.* ~/eac-setup/ 2>/dev/null; sleep 0.2; done ) &
+( while :; do cp -a /tmp/EasyAntiCheat_EOS_Setup.* ~/eac-setup/ 2>/dev/null; done ) &
 # launch Fortnite, wait for the error dialog, then Ctrl-C or:
 pkill -f 'cp -a /tmp/EasyAntiCheat'
 ls ~/eac-setup/*/EasyAntiCheat_EOS_Setup   # ~3.8 MB ELF, version 0.1.7
