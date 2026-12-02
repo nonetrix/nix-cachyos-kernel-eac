@@ -91,11 +91,12 @@ Easy Anti-Cheat Linux v2**, so games that require EAC v2 (Fortnite on Linux, bet
 since 2026-12-02) can start. Your normal kernel, bootloader, Secure Boot keys and
 generations are untouched; you only pick the EAC entry when you play.
 
-> **Status: verified up to the boot, not through EAC.** The kernel image and the
-> CachyOS-signed systemd-boot verify against the CachyOS EAC CA, the NixOS initrd
-> builds from the signed module tree, and the specialisation builds. Nobody has
-> booted this on a NixOS machine with Secure Boot and TPM 2.0 yet, so nothing
-> here proves Epic accepts the result. You are the test case.
+> **Status: working end to end, on one machine (2026-12-02).** The CachyOS-signed
+> entry booted with Secure Boot and TPM 2.0, passed every EAC v2 check, the
+> anti-cheat service ran, and Fortnite reached the lobby on
+> 7.3.5-2-cachyos-eac. Epic accepted the CachyOS EAC CA. Two caveats: it is a
+> single data point, and the anti-cheat service step below is mandatory — without
+> it the first launch stops with error 13 no matter how good the boot chain is.
 
 ### Why binary repackaging, not a source build
 
@@ -347,8 +348,13 @@ generation or disabling Secure Boot gets the machine back.
 ### Verify after booting the EAC entry
 
 ```bash
-cachyos-eac-verify
+sudo cachyos-eac-verify
 ```
+
+Run it with `sudo`. As a normal user the bootloader check cannot read `/boot`
+(`drwx------`), so it reports `systemd-boot signature missing or not
+CachyOS-signed` even on a working chain, and the sbctl tracking check cannot see
+anything and reports a false `OK`.
 
 It checks, and prints `[ OK ]`/`[FAIL]` for each:
 
@@ -367,22 +373,7 @@ It checks, and prints `[ OK ]`/`[FAIL]` for each:
 `eac-status` from `cachyos-settings` is not packaged for NixOS; this script is the
 closest equivalent, not the real thing.
 
-### The actual acceptance test, and what errors mean
-
-Launch Fortnite from the Epic Games Launcher (Proton beta). EAC v2 installs and
-starts its systemd service only while the game runs; there is no anti-cheat
-kernel module. Success means the game reaches the menu.
-
-| What you see | Likely missing requirement |
-| --- | --- |
-| Firmware refuses to boot with a Secure Boot violation | CachyOS EAC CA not in `db`, or sbctl re-signed the bootloader/kernel (it now has two signatures) |
-| Boots, but the game says the system is not supported | wrong entry: the EAC options are missing from the measured command line. Check `cat /proc/cmdline`, then boot via `cachyos-eac-boot-once` |
-| Kernel panic, root filesystem cannot be mounted | the EAC kernel was booted with an initrd built for another kernel; reinstall with `cachyos-eac-install` |
-| `dmesg` shows `module verification failed: signature and/or required key missing` | an unsigned or DKMS module; the EAC kernel only loads its own signed modules |
-| Game starts, EAC complains about the environment | IOMMU off in firmware or `iommu.passthrough` not 0; check `cachyos-eac-verify` |
-| `sbverify --list` shows two signatures | sbctl signed the CachyOS files; `sbctl remove-file` and reinstall |
-
-### The anti-cheat service (first protected launch)
+### Before the first launch: the anti-cheat service
 
 Booting the EAC entry is not the last step. On the first protected launch Epic
 asks systemd to install an anti-cheat service, and on NixOS that step fails before
@@ -478,6 +469,9 @@ binary:
 nix flake lock            # adds the eacSetup input
 ```
 
+If you replace the captured binary later (EAC ships a new version with a game
+update), `nix flake update eacSetup` picks up the new copy.
+
 Import the module in the same aspect or module that enables `cachyos-eac`, and
 hand it both the package set and the binary:
 
@@ -500,15 +494,71 @@ systemctl status easyanticheat_eos.socket --no-pager
 cat ~/.cache/com.epicgames.easyanticheat/service.log
 ```
 
-If it still reports 13, the next thing to try is `programs.nix-ld.enable = true`,
-which makes FHS binaries such as this one resolve `libsystemd.so.0` and keeps the
-`systemd-run --user` fallback alive instead of dying with 127.
+`programs.nix-ld.enable = true` is **required**, not a fallback. It is what makes
+the helper resolve `libsystemd.so.0` when EAC re-runs it through the user systemd
+manager and when the installed service runs as root. Without it that re-run dies
+with 127 before it can do anything. Put it next to the import:
 
-> **Not verified end to end.** The service, the socket and the packaged binary
-> build and run (`easyanticheat_eos --version` → `0.1.7`), and the paths match
-> what Epic's installer writes, but whether EAC accepts a service it did not
-> install itself, and the exact contents it expects in `authorizedusers/<uid>`,
-> have not been confirmed. Treat this as the current best attempt, not a fix.
+```nix
+    programs.nix-ld.enable = true;
+```
+
+#### What the first launch looks like
+
+With the units in place, the first protected launch still shows a **polkit
+password prompt**: EAC finds the service but has not recorded it yet, so it
+re-runs `install prod-fn` through `pkexec` as root. Let it run once. You do not
+need EAC to rewrite its binary or units — it records the product id, writes
+`authorizedusers/<uid>` and starts the socket:
+
+```
+[Info] Root privileges required. Running install with pkexec.
+[Info] Authorizing user 1000.
+[Info] Wrote file '/var/lib/easyanticheat_eos/authorizedusers/1000'.
+[Info] Running systemctl start easyanticheat_eos.socket.
+[Info] Operation succeeded.
+```
+
+From then on the game connects to `@easyanticheat_eos` and the service logs:
+
+```
+[EAC] [Service] [Info] Running service, version 0.1.7.
+[EAC] [Service] [Info] ProductId prod-fn is already recorded.
+```
+
+Confirmed on NixOS 2026-12-02: the game reached the lobby with
+`easyanticheat_eos.service` `active (running)`.
+
+#### If the service does not start
+
+- Check `systemctl status easyanticheat_eos.service`; you want `active (running)`.
+- If it printed the setup usage and exited 1, `EAC_MODE_SERVICE=1` is missing —
+  that single variable is the difference between the two modes.
+- A failed start leaves the socket in `trigger-limit-hit`. Clear it before trying
+  again: `sudo systemctl reset-failed easyanticheat_eos.socket easyanticheat_eos.service && sudo systemctl restart easyanticheat_eos.socket`.
+- After a `switch` that changes the module or its package, restart the socket the
+  same way; otherwise the running service keeps using the old binary.
+
+### The actual acceptance test, and what errors mean
+
+Have you done **Before the first launch: the anti-cheat service** above? Do it
+first. On a stock NixOS the launch gets past every requirement check and then dies
+with `Easy Anti-Cheat service installation failed with 13`, because Epic's
+installer cannot run from inside Proton. That is a NixOS packaging problem, not a
+reason to go back and re-check the boot chain.
+
+Launch Fortnite from the Epic Games Launcher (Proton beta). EAC v2 installs and
+starts its systemd service only while the game runs; there is no anti-cheat
+kernel module. Success means the game reaches the menu.
+
+| What you see | Likely missing requirement |
+| --- | --- |
+| Firmware refuses to boot with a Secure Boot violation | CachyOS EAC CA not in `db`, or sbctl re-signed the bootloader/kernel (it now has two signatures) |
+| Boots, but the game says the system is not supported | wrong entry: the EAC options are missing from the measured command line. Check `cat /proc/cmdline`, then boot via `cachyos-eac-boot-once` |
+| Kernel panic, root filesystem cannot be mounted | the EAC kernel was booted with an initrd built for another kernel; reinstall with `cachyos-eac-install` |
+| `dmesg` shows `module verification failed: signature and/or required key missing` | an unsigned or DKMS module; the EAC kernel only loads its own signed modules |
+| Game starts, EAC complains about the environment | IOMMU off in firmware or `iommu.passthrough` not 0; check `cachyos-eac-verify` |
+| `sbverify --list` shows two signatures | sbctl signed the CachyOS files; `sbctl remove-file` and reinstall |
 
 ### Known limitations
 
@@ -516,15 +566,20 @@ which makes FHS binaries such as this one resolve `libsystemd.so.0` and keeps th
   lists Canonical, Fedora, Universal Blue, Debian, openSUSE, SUSE, Rocky,
   Microsoft and AlmaLinux. The 2026-12-02 Fortnite post says CachyOS was tested
   successfully, which implies the list has been extended, but no updated list
-  naming CachyOS has been published. If Epic does not accept the CachyOS EAC CA,
-  nothing on the NixOS side can fix it: the kernel cannot be re-signed by you.
-- **Never tested end to end on NixOS.** This flake wires up a NixOS initrd and
+  naming CachyOS has been published. In practice Epic accepted the CachyOS EAC CA
+  on 2026-12-02, since the game reached the lobby through this exact setup, but
+  the list itself still does not name CachyOS and this could change at any update.
+- **Verified on exactly one machine.** This flake wires up a NixOS initrd and
   boot chain around CachyOS' signed kernel; the kernel, modules and bootloader
-  are CachyOS' own, the initrd is not.
+  are CachyOS' own, the initrd is not. That combination booted and reached the
+  Fortnite lobby on 2026-12-02 (AMD, systemd-boot, sbctl keys), which is one data
+  point, not a promise for other hardware, firmware or future EAC builds.
 - **The anti-cheat service is a separate manual step.** Epic's installer cannot
-  run from inside Proton on NixOS (exit 127, reported as error 13); see *The
-  anti-cheat service* above for the package and the patch that pre-install it.
-  That module is not confirmed to satisfy Epic's check yet.
+  run from inside Proton on NixOS (exit 127, reported as error 13); see *Before
+  the first launch* above for the package and the patch that pre-install it. It
+  does satisfy Epic's check — the client connects to the socket and the game
+  runs — but expect one polkit prompt on the very first launch while EAC records
+  the product id and authorises your user.
 - **No out-of-tree modules.** DKMS does not work: modules must be signed at
   kernel build time. NVIDIA (`linux-cachyos-eac-nvidia-open`,
   `linux-cachyos-eac-nvidia-580xx`), ZFS (`linux-cachyos-eac-zfs`) and r8125
