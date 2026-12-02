@@ -1,0 +1,59 @@
+diff --git a/lib/easyanticheat-eos.nix b/lib/easyanticheat-eos.nix
+new file mode 100644
+index 0000000..04d8437
+--- /dev/null
++++ b/lib/easyanticheat-eos.nix
+@@ -0,0 +1,53 @@
++{pkgs, src}: let
++  # Epic ships this binary inside the game's EasyAntiCheat directory and runs it
++  # as a self-installer; the same file is also the systemd service. It is an FHS
++  # binary linked against libsystemd.so.0, so it is patched to use the store's
++  # systemd rather than /usr/lib.
++  easyanticheat_eos = pkgs.callPackage ({stdenv, autoPatchelfHook, systemd}:
++    stdenv.mkDerivation {
++      pname = "easyanticheat_eos";
++      version = "0.1.7";
++
++      # Local copy of EasyAntiCheat_EOS_Setup taken from the Fortnite install.
++      inherit src;
++
++      dontUnpack = true;
++      nativeBuildInputs = [autoPatchelfHook];
++      buildInputs = [systemd stdenv.cc.cc.lib];
++
++      installPhase = ''
++        install -Dm755 $src $out/bin/easyanticheat_eos
++      '';
++    }) {};
++in {
++  # The service is socket-activated: the anti-cheat client connects to the
++  # abstract socket and systemd starts the service for as long as the game runs.
++  systemd.sockets.easyanticheat_eos = {
++    description = "Easy Anti-Cheat (Epic Online Services) - starts the anti-cheat service when a protected game launches";
++    documentation = ["https://easy.ac"];
++    wantedBy = ["sockets.target"];
++    socketConfig.ListenSequentialPacket = "@easyanticheat_eos";
++  };
++
++  systemd.services.easyanticheat_eos = {
++    description = "Easy Anti-Cheat (Epic Online Services)";
++    documentation = ["https://easy.ac"];
++    requires = ["easyanticheat_eos.socket"];
++    startLimitIntervalSec = 10;
++    startLimitBurst = 20;
++    serviceConfig.ExecStart = "${easyanticheat_eos}/bin/easyanticheat_eos";
++  };
++
++  # EAC's installer checks these paths before deciding it has to install
++  # anything. Providing them means it never tries to escalate out of the game's
++  # Proton sandbox (which fails on NixOS with "systemd-run exited with code
++  # 127", surfaced as "service installation failed with 13").
++  systemd.tmpfiles.rules = [
++    "d /usr/local/bin 0755 root root -"
++    "L+ /usr/local/bin/easyanticheat_eos - - - - ${easyanticheat_eos}/bin/easyanticheat_eos"
++    "d /var/lib/easyanticheat_eos 0755 root root -"
++    "d /var/lib/easyanticheat_eos/authorizedusers 0755 root root -"
++    # One file per authorized UID; noah is 1000.
++    "f /var/lib/easyanticheat_eos/authorizedusers/1000 0644 root root -"
++  ];
++}

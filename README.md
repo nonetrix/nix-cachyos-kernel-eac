@@ -382,6 +382,127 @@ kernel module. Success means the game reaches the menu.
 | Game starts, EAC complains about the environment | IOMMU off in firmware or `iommu.passthrough` not 0; check `cachyos-eac-verify` |
 | `sbverify --list` shows two signatures | sbctl signed the CachyOS files; `sbctl remove-file` and reinstall |
 
+### The anti-cheat service (first protected launch)
+
+Booting the EAC entry is not the last step. On the first protected launch Epic
+asks systemd to install an anti-cheat service, and on NixOS that step fails before
+the game starts:
+
+```
+Easy Anti-Cheat service installation failed with 13.
+```
+
+`~/.cache/com.epicgames.easyanticheat/service.log` says why:
+
+```
+[Info] The service is not installed.
+[Info] no_new_privs is set, probably by Proton's seccomp filter. Rerunning via systemd-run --user.
+[Err!] systemd-run exited with code 127.
+[Err!] Operation failed with 13.
+```
+
+127 is "cannot execute". The helper Epic runs is an FHS binary linked against
+`libsystemd.so.0`, and NixOS has no `/usr/lib/libsystemd.so.0`, so the process the
+user manager starts cannot even load its libraries. Nothing about Secure Boot,
+the kernel or the signature is involved at this point: EAC has already accepted
+the boot chain and got as far as installing its service.
+
+#### What the service actually is
+
+Epic's setup binary doubles as the service. On a writable distro it installs:
+
+| Path | Purpose |
+| --- | --- |
+| `/usr/local/bin/easyanticheat_eos` | the service binary |
+| `/usr/lib/systemd/system/easyanticheat_eos.socket` | `ListenSequentialPacket=@easyanticheat_eos` (abstract socket) |
+| `/usr/lib/systemd/system/easyanticheat_eos.service` | `ExecStart=/usr/local/bin/easyanticheat_eos`, `Requires=` the socket, `StartLimitIntervalSec=10`, `StartLimitBurst=20` |
+| `/var/lib/easyanticheat_eos/authorizedusers/<uid>` | one empty marker file per authorized user |
+
+It is socket-activated: the game connects to the abstract socket, systemd starts
+the service, and it stops when the game exits. NixOS' systemd does search
+`/usr/lib/systemd/system` (check `systemctl show -p UnitPath`), which is why a
+native unit pair is enough to satisfy it.
+
+#### Get the helper yourself
+
+Epic does not ship the Linux helper as a separate download, and it must not be
+committed here, so copy your own out of a launch attempt. The game writes it to
+`/tmp/EasyAntiCheat_EOS_Setup.XXXXXX/` and deletes it seconds later, so watch for
+it while launching Fortnite once:
+
+```bash
+mkdir -p ~/eac-setup
+( while :; do cp -a /tmp/EasyAntiCheat_EOS_Setup.* ~/eac-setup/ 2>/dev/null; sleep 0.2; done ) &
+# launch Fortnite, wait for the error dialog, then Ctrl-C or:
+pkill -f 'cp -a /tmp/EasyAntiCheat'
+ls ~/eac-setup/*/EasyAntiCheat_EOS_Setup   # ~3.8 MB ELF, version 0.1.7
+```
+
+Sanity check that you got a working copy:
+
+```bash
+ldd ~/eac-setup/*/EasyAntiCheat_EOS_Setup | grep -E 'libsystemd|not found'
+# expected: libsystemd.so.0 => not found   <- this is the NixOS problem
+```
+
+#### Patch your configuration
+
+`patches/easyanticheat-eos.patch` adds one file, `lib/easyanticheat-eos.nix`,
+which packages that binary against the store's systemd and declares the socket,
+the service and the tmpfiles entries. It applies to any NixOS config tree:
+
+```bash
+git apply /path/to/nix-cachyos-kernel-eac/patches/easyanticheat-eos.patch
+```
+
+Then wire it up. Put the binary outside the repository and point a non-flake
+path input at its directory, so the flake stays pure without committing Epic's
+binary:
+
+```nix
+# flake.nix, in inputs
+    eacSetup = {
+      url = "path:/home/YOU/eac-setup";
+      flake = false;
+    };
+```
+
+```bash
+nix flake lock            # adds the eacSetup input
+```
+
+Import the module in the same aspect or module that enables `cachyos-eac`, and
+hand it both the package set and the binary:
+
+```nix
+    imports = [
+      inputs.nix-cachyos-kernel.nixosModules.cachyos-eac
+      (import ./lib/easyanticheat-eos.nix {
+        pkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
+        src = inputs.eacSetup + "/EasyAntiCheat_EOS_Setup";
+      })
+    ];
+```
+
+The `authorizedusers/1000` entry in the patch assumes your UID is 1000; change it
+if it is not. Rebuild, re-sign `/boot` if Secure Boot is on, and launch the game
+again from the EAC entry. Verify with:
+
+```bash
+systemctl status easyanticheat_eos.socket --no-pager
+cat ~/.cache/com.epicgames.easyanticheat/service.log
+```
+
+If it still reports 13, the next thing to try is `programs.nix-ld.enable = true`,
+which makes FHS binaries such as this one resolve `libsystemd.so.0` and keeps the
+`systemd-run --user` fallback alive instead of dying with 127.
+
+> **Not verified end to end.** The service, the socket and the packaged binary
+> build and run (`easyanticheat_eos --version` → `0.1.7`), and the paths match
+> what Epic's installer writes, but whether EAC accepts a service it did not
+> install itself, and the exact contents it expects in `authorizedusers/<uid>`,
+> have not been confirmed. Treat this as the current best attempt, not a fix.
+
 ### Known limitations
 
 - **Epic's published key list does not name CachyOS.** The 2026-10-14 EAC v2 post
@@ -393,6 +514,10 @@ kernel module. Success means the game reaches the menu.
 - **Never tested end to end on NixOS.** This flake wires up a NixOS initrd and
   boot chain around CachyOS' signed kernel; the kernel, modules and bootloader
   are CachyOS' own, the initrd is not.
+- **The anti-cheat service is a separate manual step.** Epic's installer cannot
+  run from inside Proton on NixOS (exit 127, reported as error 13); see *The
+  anti-cheat service* above for the package and the patch that pre-install it.
+  That module is not confirmed to satisfy Epic's check yet.
 - **No out-of-tree modules.** DKMS does not work: modules must be signed at
   kernel build time. NVIDIA (`linux-cachyos-eac-nvidia-open`,
   `linux-cachyos-eac-nvidia-580xx`), ZFS (`linux-cachyos-eac-zfs`) and r8125
