@@ -167,16 +167,22 @@ which the command line and sysctl do.
 ### How the boot entry is built
 
 The kernel alone is not enough: EAC also requires the boot manager to be signed
-by a trusted key and to measure what it loads into the TPM. Your own
-systemd-boot/Lanzaboote is signed with your key, which EAC does not accept.
+by a trusted key and to measure what it loads into the TPM.
 
 So this uses the second of the two options: a **separate firmware entry** that
 runs the CachyOS-signed systemd-boot, with its own loader entry. A virtual
 `boot.kernelPackages` (the first option) cannot work here: NixOS would either sign
-the kernel with your key (Lanzaboote) or boot it through a boot manager signed
-with your key, and EAC rejects both. The kernel is not rebuilt, so its signature
-survives; NixOS still generates the initrd, because its stage-1 has to load
-modules from the *same* kernel version.
+the kernel with your own key (Lanzaboote) or boot it through a boot manager signed
+with your own key.
+
+Your own key is not the problem. Epic scopes the requirement to "the keys used to
+verify the boot chain and kernel modules for the boot session where a protected
+game runs", and its FAQ says explicitly that you may enrol your own keys for other
+boot options — they belong in `db`, not in MOKs, because every enrolled MOK must
+be well-known. So sign your normal bootloader and kernels with your own key; the
+EAC session just has to be verified by the CachyOS EAC CA instead. The kernel is
+not rebuilt, so its signature survives; NixOS still generates the initrd, because
+its stage-1 has to load modules from the *same* kernel version.
 
 ```
 ESP/
@@ -191,7 +197,9 @@ ESP/
 other systemd-boot on the same partition. If you already use systemd-boot or
 Lanzaboote, the EAC screen follows your existing default; select **CachyOS (EAC)**
 in the menu, or re-run the installer with `--write-loader-conf` knowing that it
-changes the default for *every* systemd-boot on that ESP.
+changes the default for *every* systemd-boot on that ESP. If `loader.conf` sets
+`timeout 0` there is no menu and the default entry boots immediately — hold
+**Space** while the CachyOS screen starts to show the menu anyway.
 
 ### Enable it
 
@@ -239,57 +247,102 @@ reject it.
 
 ### One-time Secure Boot and systemd-boot setup
 
-These four steps are manual on purpose. Nothing here touches firmware, keys, the
-boot order or the ESP on its own; every command is meant to be read first.
+Manual on purpose: nothing here touches firmware, keys, the boot order or the ESP
+on its own, and every command is meant to be read first. The end state is your own
+key in `db` signing your normal boot chain, the CachyOS EAC CA in `db` verifying
+the EAC chain, and the EAC entry in `EFI/cachyos-eac` with its own firmware entry.
 
-**0. Understand what can break.** Changing Secure Boot keys changes what the TPM
-measures. BitLocker on a Windows dual boot can ask for its recovery key, and a
-LUKS volume you bound to the TPM will ask for its passphrase. Have those ready
-before step 1. If you do not already use Secure Boot with keys you created, set
-that up first; this guide assumes your own keys are already enrolled.
+**0. Know what can break.** Changing Secure Boot keys changes what the TPM
+measures. BitLocker on a dual boot can ask for its recovery key, and a TPM-bound
+LUKS volume for its passphrase. Make sure you can disable Secure Boot in the
+firmware before you start.
 
-**1. Enrol the CachyOS EAC CA in `db` (once).**
+**1. Put the firmware into Setup Mode.** With Secure Boot **disabled**, clear the
+Secure Boot keys (ASUS: Advanced → Boot → Secure Boot → Key Management → delete
+the keys). Then check:
 
 ```bash
-cachyos-eac-enroll-db            # prints the plan, changes nothing
-cachyos-eac-enroll-db --execute  # installs the CA and runs sbctl enroll-keys
+sudo nix run nixpkgs#sbctl -- status   # Setup Mode: Enabled, Secure Boot: Disabled
 ```
 
-which does:
+This removes the vendor keys. They are re-added in the next step, so do not stop
+here.
+
+**2. Create your key and enrol it together with the CachyOS EAC CA.**
+
+From a checkout of this flake:
 
 ```bash
-install -Dm644 .../cachyos-eac-ca.der /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
-sudo sbctl enroll-keys --append --partial db --custom --ignore-immutable
-sudo sbctl list-enrolled-keys    # db must list "CachyOS EAC CA"
+sudo nix run nixpkgs#sbctl -- create-keys
+CA=$(nix build --no-link --print-out-paths .#cachyos-eac-signing-key)
+sudo install -Dm644 "$CA/usr/share/cachyos-eac/cachyos-eac-ca.der" \
+  /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
+sudo nix run nixpkgs#sbctl -- enroll-keys --microsoft --custom
+sudo nix run nixpkgs#sbctl -- list-enrolled-keys
 ```
 
-`--append` keeps your keys and Microsoft's, `--partial db` only touches `db`.
-Run it once: sbctl does not deduplicate and firmware key storage is small.
+`db` must list `Database Key`, Microsoft's certificates and `CachyOS EAC CA`. On
+ASUS and Gigabyte boards do **not** add `--firmware-builtin`: it can create
+duplicate entries and the board then stops with a Secure Boot violation. If that
+already happened, clear the keys to get back to Setup Mode and enrol again with
+the command above.
 
-**2. Install the signed boot chain to the ESP.**
+If you already use Secure Boot with your own sbctl keys, skip Setup Mode and use
+the append path instead: `cachyos-eac-enroll-db` to review,
+`cachyos-eac-enroll-db --execute` to run it. That keeps your existing keys and
+only adds the CachyOS EAC CA (`--append --partial db`). Do not run it twice:
+sbctl does not deduplicate and firmware key storage is small.
+
+**3. Sign your normal boot chain.** Still with Secure Boot off:
 
 ```bash
-cachyos-eac-install --dry-run   # review
+sudo nix shell nixpkgs#sbctl -c bash -c '
+  sbctl sign -s /boot/EFI/systemd/systemd-bootx64.efi
+  sbctl sign -s /boot/EFI/BOOT/BOOTX64.EFI
+  for f in /boot/EFI/nixos/*.efi; do sbctl sign -s "$f"; done
+  sbctl verify
+'
+```
+
+Every file must show a tick. Both the boot manager and the kernel images need it:
+the firmware checks the boot manager, and the boot manager asks the firmware to
+load the kernel, which is verified the same way. The `-initrd.efi` files will
+report `unrecognized PE machine` — they are initrds, not EFI executables, and
+firmware never verifies them.
+
+**4. Enable Secure Boot** in the firmware and boot your normal entry. Confirm with
+`bootctl status | grep -i 'secure boot'`. If the board refuses to boot, disable
+Secure Boot again and check `sbctl verify`.
+
+**5. Install the EAC entry and boot it.**
+
+```bash
+sudo cachyos-eac-install --dry-run   # review
 sudo cachyos-eac-install
+cachyos-eac-boot-once                # or pick "CachyOS EAC" in the firmware menu
 ```
 
-It copies the CachyOS-signed systemd-boot, the CachyOS-signed kernel and the
-NixOS-built initrd to `EFI/cachyos-eac/`, verifies all signatures *after*
+The installer copies the CachyOS-signed systemd-boot, the CachyOS-signed kernel
+and the NixOS-built initrd to `EFI/cachyos-eac/`, verifies all signatures *after*
 copying, writes `loader/entries/cachyos-eac.conf`, and creates the "CachyOS EAC"
 firmware entry with `efibootmgr --create-only` (boot order unchanged). It never
 runs `sbctl sign`; if `sbctl list-files` already tracks those paths, remove them
 with `sbctl remove-file <path>` and re-run the installer.
 
-**3. Enable Secure Boot** in the firmware if it is still off.
+When the CachyOS screen starts, hold **Space** to force the menu and pick
+**CachyOS (EAC)**. The next reboot after the session goes back to your normal
+default entry.
 
-**4. Boot it.**
+**6. Verify from inside the EAC boot.**
 
 ```bash
-cachyos-eac-boot-once   # sets EFI BootNext, reboots once
+sudo cachyos-eac-verify   # all checks must pass
 ```
 
-or pick "CachyOS EAC" in the firmware boot menu. The next reboot after that goes
-back to your normal default entry.
+**After every rebuild.** `nixos-rebuild switch` and `boot` rewrite the kernel and
+bootloader copies under `/boot`, which drops your signature. Re-run step 3 before
+rebooting, or the firmware refuses to boot with Secure Boot on. Selecting an older
+generation or disabling Secure Boot gets the machine back.
 
 ### Verify after booting the EAC entry
 
