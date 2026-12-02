@@ -1,3 +1,7 @@
+# ⚠️ WARNING THIS IS AI SLOP DO NOT EXPECT STABILITY, THE KERNEL HASN'T BEEN PORTED YET I ONLY FORKED IT FOR NOW ⚠️
+
+---
+
 # Nix packages for CachyOS Kernel
 
 This repo contains Linux kernels with both [CachyOS patches](https://github.com/CachyOS/kernel-patches) and [CachyOS tunings](https://github.com/CachyOS/linux-cachyos), as well as [CachyOS-patched ZFS module](https://github.com/CachyOS/zfs).
