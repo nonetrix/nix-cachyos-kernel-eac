@@ -76,6 +76,11 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     # Name of the kernel image inside $out, as NixOS' bootloader code expects.
     target = "bzImage";
 
+    # Version helpers NixOS reads straight off the kernel (e.g. btrfs.nix).
+    baseVersion = lib.head (lib.splitString "-rc" meta.pkgver);
+    kernelOlder = lib.versionOlder baseVersion;
+    kernelAtLeast = lib.versionAtLeast baseVersion;
+
     # x86_64 has no device trees; NixOS' hardware.deviceTree reads this.
     buildDTBs = false;
 
