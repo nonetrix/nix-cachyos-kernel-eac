@@ -20,6 +20,8 @@
 let
   meta = sources.kernel;
   modDirVersion = meta.modDirVersion;
+  # Version NixOS compares against, without any -rc suffix.
+  baseVersion = lib.head (lib.splitString "-rc" meta.pkgver);
 in
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = meta.pkgname;
@@ -77,7 +79,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     target = "bzImage";
 
     # Version helpers NixOS reads straight off the kernel (e.g. btrfs.nix).
-    baseVersion = lib.head (lib.splitString "-rc" meta.pkgver);
+    inherit baseVersion;
     kernelOlder = lib.versionOlder baseVersion;
     kernelAtLeast = lib.versionAtLeast baseVersion;
 
