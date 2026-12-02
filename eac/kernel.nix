@@ -80,10 +80,13 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     buildDTBs = false;
 
     # NixOS reads kernel feature flags here instead of probing the config (which a
-    # binary package cannot provide at evaluation time). The shipped kernel has
-    # CONFIG_EFI_STUB=y, so systemd-boot can start it directly.
+    # binary package cannot provide at evaluation time). These are nixpkgs' x86_64
+    # defaults, and all three are true in the shipped config:
+    # CONFIG_EFI_STUB=y, CONFIG_IP_NF_MATCH_RPFILTER=m, CONFIG_IA32_EMULATION=y.
     features = {
       efiBootStub = true;
+      netfilterRPFilter = true;
+      ia32Emulation = true;
     };
 
     # The kernel's own configuration, extracted from the signed 7.3.5-2 image with
