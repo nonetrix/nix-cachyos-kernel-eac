@@ -1,9 +1,9 @@
 diff --git a/lib/easyanticheat-eos.nix b/lib/easyanticheat-eos.nix
 new file mode 100644
-index 0000000..04d8437
+index 0000000..814c6da
 --- /dev/null
 +++ b/lib/easyanticheat-eos.nix
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,63 @@
 +{pkgs, src}: let
 +  # Epic ships this binary inside the game's EasyAntiCheat directory and runs it
 +  # as a self-installer; the same file is also the systemd service. It is an FHS
@@ -35,13 +35,23 @@ index 0000000..04d8437
 +    socketConfig.ListenSequentialPacket = "@easyanticheat_eos";
 +  };
 +
++  # Mirrors the unit Epic's installer writes. EAC_MODE_SERVICE is the switch that
++  # makes the binary act as the service instead of printing its setup usage; it
++  # is Type=notify, so the service only counts as started once it says so.
 +  systemd.services.easyanticheat_eos = {
 +    description = "Easy Anti-Cheat (Epic Online Services)";
 +    documentation = ["https://easy.ac"];
 +    requires = ["easyanticheat_eos.socket"];
 +    startLimitIntervalSec = 10;
 +    startLimitBurst = 20;
-+    serviceConfig.ExecStart = "${easyanticheat_eos}/bin/easyanticheat_eos";
++    serviceConfig = {
++      ExecStart = "${easyanticheat_eos}/bin/easyanticheat_eos";
++      Type = "notify";
++      NotifyAccess = "main";
++      NonBlocking = "yes";
++      TimeoutStartSec = 10;
++      Environment = ["EAC_MODE_SERVICE=1"];
++    };
 +  };
 +
 +  # EAC's installer checks these paths before deciding it has to install

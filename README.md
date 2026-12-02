@@ -415,13 +415,20 @@ Epic's setup binary doubles as the service. On a writable distro it installs:
 | --- | --- |
 | `/usr/local/bin/easyanticheat_eos` | the service binary |
 | `/usr/lib/systemd/system/easyanticheat_eos.socket` | `ListenSequentialPacket=@easyanticheat_eos` (abstract socket) |
-| `/usr/lib/systemd/system/easyanticheat_eos.service` | `ExecStart=/usr/local/bin/easyanticheat_eos`, `Requires=` the socket, `StartLimitIntervalSec=10`, `StartLimitBurst=20` |
+| `/usr/lib/systemd/system/easyanticheat_eos.service` | `ExecStart=/usr/local/bin/easyanticheat_eos`, `Type=notify`, `NotifyAccess=main`, `NonBlocking=yes`, `TimeoutStartSec=10`, `Environment=EAC_MODE_SERVICE=1`, `Requires=` the socket, `StartLimitIntervalSec=10`, `StartLimitBurst=20` |
 | `/var/lib/easyanticheat_eos/authorizedusers/<uid>` | one empty marker file per authorized user |
 
 It is socket-activated: the game connects to the abstract socket, systemd starts
 the service, and it stops when the game exits. NixOS' systemd does search
 `/usr/lib/systemd/system` (check `systemctl show -p UnitPath`), which is why a
 native unit pair is enough to satisfy it.
+
+The one setting you cannot guess from the socket name is
+`Environment=EAC_MODE_SERVICE=1`. Without it the binary treats a no-argument run
+as a mistyped setup command: it prints its whole usage text and exits 1, systemd
+reports the unit as failed, the socket hits its trigger limit, and the game still
+will not start. With it, the first line of the journal is
+`[EAC] [Service] [Info] Running service, version 0.1.7.`
 
 #### Get the helper yourself
 
