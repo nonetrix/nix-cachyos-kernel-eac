@@ -61,6 +61,11 @@ in
       # this sysctl keeps kexec disabled for the running system too.
       boot.kernel.sysctl."kernel.kexec_load_disabled" = 1;
 
+      # Out-of-tree modules cannot be built against a prebuilt kernel and would
+      # not carry CachyOS' signature, so the EAC entry runs without them. The
+      # normal generation keeps building and loading them as before.
+      boot.extraModulePackages = lib.mkForce [ ];
+
       assertions = [
         {
           assertion = !(config.boot.supportedFilesystems.zfs or false);
@@ -71,27 +76,25 @@ in
             up. Disable ZFS or do not enable cachyos-eac.
           '';
         }
-        {
-          assertion = config.boot.extraModulePackages == [ ];
-          message = ''
-            cachyos-eac: boot.extraModulePackages cannot be built against the
-            prebuilt EAC kernel (it ships no build tree, and rebuilt modules would
-            not be signed by CachyOS). Remove them for the EAC entry; amdgpu and
-            the other in-tree drivers are already in the kernel package.
-          '';
-        }
       ];
     };
 
-    warnings = [
-      ''
-        cachyos-eac: the EAC kernel also shows up as a normal NixOS boot entry
-        (specialisation "${cfg.specialisationName}"). Booting it from your ordinary
-        bootloader does NOT pass Easy Anti-Cheat, because that boot chain is not
-        verified by the CachyOS-signed systemd-boot. Use cachyos-eac-install /
-        cachyos-eac-boot-once instead.
-      ''
-    ];
+    warnings =
+      [
+        ''
+          cachyos-eac: the EAC kernel also shows up as a normal NixOS boot entry
+          (specialisation "${cfg.specialisationName}"). Booting it from your ordinary
+          bootloader does NOT pass Easy Anti-Cheat, because that boot chain is not
+          verified by the CachyOS-signed systemd-boot. Use cachyos-eac-install /
+          cachyos-eac-boot-once instead.
+        ''
+      ]
+      ++ lib.optional (config.boot.extraModulePackages != [ ]) ''
+        cachyos-eac: boot.extraModulePackages are dropped from the EAC boot entry,
+        because the EAC kernel only loads modules signed with it. Your normal
+        generation still loads them. Modules listed in boot.kernelModules that come
+        from those packages will fail to load in the EAC entry.
+      '';
 
     environment.systemPackages = with eac; [
       cachyos-eac-install

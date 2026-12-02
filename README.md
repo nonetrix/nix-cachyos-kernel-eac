@@ -344,7 +344,9 @@ kernel module. Success means the game reaches the menu.
   kernel build time. NVIDIA (`linux-cachyos-eac-nvidia-open`,
   `linux-cachyos-eac-nvidia-580xx`), ZFS (`linux-cachyos-eac-zfs`) and r8125
   exist as prebuilt CachyOS packages but are not wired up here. In-tree amdgpu is
-  fine. The module asserts if ZFS or `boot.extraModulePackages` are enabled.
+  fine. `boot.extraModulePackages` are dropped from the EAC entry with a warning
+  (the normal generation keeps them); ZFS is rejected outright, because a ZFS
+  root could not boot without those modules.
 - **`linux-cachyos-eac-headers` is not used**, per the CachyOS wiki.
 - **The version is whatever CachyOS ships** (currently 7.3.5-2). Its module ABI
   only matches that exact kernel.
