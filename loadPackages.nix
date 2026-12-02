@@ -13,9 +13,11 @@ let
       ];
   kernels = load ./kernel-cachyos;
   packages = load ./kernel-cachyos/packages.nix;
+  eac = load ./eac;
 in
 kernels
 // packages
+// eac
 // {
   zfs-cachyos = packages.linuxPackages-cachyos-latest.zfs_cachyos;
   zfs-cachyos-lto = packages.linuxPackages-cachyos-latest-lto.zfs_cachyos;
