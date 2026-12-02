@@ -51,6 +51,7 @@ This repo provides the following kernel variants, consistent with the [upstream 
         ├───linux-cachyos-bmq-lto (no binary cache)
         ├───linux-cachyos-deckify
         ├───linux-cachyos-deckify-lto (no binary cache)
+        ├───linux-cachyos-eac (prebuilt, CachyOS-signed; see Easy Anti-Cheat)
         ├───linux-cachyos-eevdf
         ├───linux-cachyos-eevdf-lto (no binary cache)
         ├───linux-cachyos-hardened
@@ -82,6 +83,296 @@ For each linux kernel entry under `packages`, we have a corresponding `linuxPack
 
 - `linux-cachyos-latest` -> `inputs.nix-cachyos-kernel.legacyPackages.x86_64-linux.linuxPackages-cachyos-latest`
 - `linux-cachyos-lts-lto` -> `inputs.nix-cachyos-kernel.legacyPackages.x86_64-linux.linuxPackages-cachyos-lts-lto`
+
+## Easy Anti-Cheat: `linux-cachyos-eac`
+
+This adds a separate boot entry that runs the **prebuilt kernel CachyOS signs for
+Easy Anti-Cheat Linux v2**, so games that require EAC v2 (Fortnite on Linux, beta
+since 2026-12-02) can start. Your normal kernel, bootloader, Secure Boot keys and
+generations are untouched; you only pick the EAC entry when you play.
+
+> **Status: verified up to the boot, not through EAC.** The kernel image and the
+> CachyOS-signed systemd-boot verify against the CachyOS EAC CA, the NixOS initrd
+> builds from the signed module tree, and the specialisation builds. Nobody has
+> booted this on a NixOS machine with Secure Boot and TPM 2.0 yet, so nothing
+> here proves Epic accepts the result. You are the test case.
+
+### Why binary repackaging, not a source build
+
+EAC Linux v2 only starts a protected game when the kernel and every module were
+signed with a key on Epic's well-known list, and the boot chain was verified
+against the Secure Boot `db` and measured into the TPM. A kernel built by this
+flake would be signed with *your* key: the firmware would accept it (it is in
+your `db`), EAC would not. That is the same dead end as a Lanzaboote or
+self-signed setup, and it is why `mkCachyKernel` is the wrong tool here.
+
+So `linux-cachyos-eac` is a binary repackaging of the Arch package
+`linux-cachyos-eac` from the CachyOS repository. The package is unpacked
+verbatim: the `bzImage` and all 6,594 modules keep the signatures CachyOS applied
+at build time. The derivation only adds `depmod` metadata (`modules.dep` and
+friends), which the Arch package leaves to pacman, and presents the tree in the
+shape NixOS expects (`$out/bzImage`, `$out/lib/modules/7.3.5-2-cachyos-eac/`).
+Nothing rebuilds, strips, patches or re-signs a signed file.
+
+There is deliberately **no** source-built `linux-cachyos-eac-unsigned`. A
+source-built variant would almost certainly not pass EAC, and offering one under
+a similar name invites booting the wrong thing.
+
+What was checked here:
+
+```bash
+# kernel image, as shipped and after the Nix build
+sbverify --cert cachyos-eac-ca.crt bzImage        # Signature verification OK
+#   issuer: /CN=CachyOS EAC CA/O=CachyOS
+#   signer: /CN=CachyOS EAC Signing 2026 A/O=CachyOS
+# CachyOS-signed systemd-boot
+sbverify --cert cachyos-eac-ca.crt systemd-bootx64.efi.signed   # OK
+# CA fingerprint (SHA256)
+#   2D:EC:B6:43:0E:3A:D1:22:1A:4E:6F:D3:20:00:29:7F:13:BE:51:DC:76:AB:76:F4:1F:26:FE:44:C5:E8:36:AD
+```
+
+The modules are signed with the kernel build key that the kernel itself carries
+(`CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"`), not with the Secure Boot CA,
+so they cannot be checked with `sbverify`. The kernel enforces them at load time
+because `CONFIG_MODULE_SIG_FORCE=y` is compiled in and
+`module.sig_enforce=1` is on the command line.
+
+### What the EAC kernel changes
+
+`linux-cachyos-eac/config` in the CachyOS repo is **byte-identical** to
+`linux-cachyos/config`; the EAC changes are applied by `scripts/config` in the
+`linux-cachyos-eac` PKGBUILD. The table below is the result, read out of the
+shipped kernel with `scripts/extract-ikconfig` (7.3.5-2):
+
+| Option | normal CachyOS | EAC | Effect |
+| --- | --- | --- | --- |
+| `SECURITY_LOCKDOWN_LSM_EARLY` | n | **y** | lockdown armed before early params |
+| `LOCK_DOWN_KERNEL_FORCE_NONE` | y | **n** | |
+| `LOCK_DOWN_KERNEL_FORCE_INTEGRITY` | n | **y** | lockdown defaults to integrity |
+| `MODULE_SIG_FORCE` | n | **y** | only signed modules load |
+| `INTEGRITY_MACHINE_KEYRING` | y | **n** | MOKs cannot sign modules |
+| `SECONDARY_TRUSTED_KEYRING_SIGNED_BY_BUILTIN` | n | **y** | only built-in keys are trusted |
+| `HIBERNATION` | y | **n** | lockdown forbids it anyway |
+| `ACPI_TABLE_UPGRADE` | y | **n** | initramfs ACPI tables are unsigned |
+| `INTEL_IOMMU_DEFAULT_ON` | n | **y** | IOMMU on by default |
+| `PCI_ACS_OVERRIDE` | y | **n** | no splitting of IOMMU groups |
+| `EFI_SBAT_FILE` | unset | **sbat.csv** | SBAT section for shim revocation |
+
+Unchanged but relevant: `IOMMU_DEFAULT_PASSTHROUGH` is already off, `AMD_IOMMU=y`,
+`BPF_LSM=y` and `CONFIG_LSM="landlock,lockdown,yama,integrity,bpf"` already
+include `bpf`, module signing is already SHA-512 with ECDSA. `KEXEC` and
+`KEXEC_FILE` stay compiled in; EAC only requires kexec to be **disabled at boot**,
+which the command line and sysctl do.
+
+### How the boot entry is built
+
+The kernel alone is not enough: EAC also requires the boot manager to be signed
+by a trusted key and to measure what it loads into the TPM. Your own
+systemd-boot/Lanzaboote is signed with your key, which EAC does not accept.
+
+So this uses the second of the two options: a **separate firmware entry** that
+runs the CachyOS-signed systemd-boot, with its own loader entry. A virtual
+`boot.kernelPackages` (the first option) cannot work here: NixOS would either sign
+the kernel with your key (Lanzaboote) or boot it through a boot manager signed
+with your key, and EAC rejects both. The kernel is not rebuilt, so its signature
+survives; NixOS still generates the initrd, because its stage-1 has to load
+modules from the *same* kernel version.
+
+```
+ESP/
+├── EFI/cachyos-eac/
+│   ├── systemd-bootx64.efi   CachyOS-signed systemd-boot (own firmware entry)
+│   ├── vmlinuz               CachyOS-signed EAC kernel, copied unmodified
+│   └── initrd                initrd NixOS built from the EAC module tree
+└── loader/entries/cachyos-eac.conf
+```
+
+`loader.conf` is only written when the ESP has none, because it is shared with any
+other systemd-boot on the same partition. If you already use systemd-boot or
+Lanzaboote, the EAC screen follows your existing default; select **CachyOS (EAC)**
+in the menu, or re-run the installer with `--write-loader-conf` knowing that it
+changes the default for *every* systemd-boot on that ESP.
+
+### Enable it
+
+```nix
+{
+  inputs = {
+    nix-cachyos-kernel.url = "github:nonetrix/nix-cachyos-kernel-eac";
+  };
+
+  outputs = { nixpkgs, nix-cachyos-kernel, ... }: {
+    nixosConfigurations.machine = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        nix-cachyos-kernel.nixosModules.cachyos-eac
+        {
+          nixpkgs.overlays = [ nix-cachyos-kernel.overlays.pinned ];
+
+          cachyos-eac.enable = true;
+
+          # optional: extra parameters for the EAC entry only
+          # cachyos-eac.extraKernelParams = [ "amdgpu.ppfeaturemask=0xffffffff" ];
+        }
+      ];
+    };
+  };
+}
+```
+
+`nixos-rebuild switch` then builds a specialisation named `eac` with
+`boot.kernelPackages = pkgs.cachyosKernels.linuxPackages-cachyos-eac` and this
+command line appended (`mkAfter`, so it wins over any other `lsm=`):
+
+```
+lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf iommu.passthrough=0
+intel_iommu=on amd_iommu=on module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1
+```
+
+`kernel.kexec_load_disabled=1` is also set through `boot.kernel.sysctl` for the
+running system. There is no separate NixOS option for it; the measured command
+line parameter is what EAC reads.
+
+The specialisation appears as a normal boot entry too. **Do not boot it from your
+ordinary bootloader**: that boot chain is not the CachyOS-signed one and EAC will
+reject it.
+
+### One-time Secure Boot and systemd-boot setup
+
+These four steps are manual on purpose. Nothing here touches firmware, keys, the
+boot order or the ESP on its own; every command is meant to be read first.
+
+**0. Understand what can break.** Changing Secure Boot keys changes what the TPM
+measures. BitLocker on a Windows dual boot can ask for its recovery key, and a
+LUKS volume you bound to the TPM will ask for its passphrase. Have those ready
+before step 1. If you do not already use Secure Boot with keys you created, set
+that up first; this guide assumes your own keys are already enrolled.
+
+**1. Enrol the CachyOS EAC CA in `db` (once).**
+
+```bash
+cachyos-eac-enroll-db            # prints the plan, changes nothing
+cachyos-eac-enroll-db --execute  # installs the CA and runs sbctl enroll-keys
+```
+
+which does:
+
+```bash
+install -Dm644 .../cachyos-eac-ca.der /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der
+sudo sbctl enroll-keys --append --partial db --custom --ignore-immutable
+sudo sbctl list-enrolled-keys    # db must list "CachyOS EAC CA"
+```
+
+`--append` keeps your keys and Microsoft's, `--partial db` only touches `db`.
+Run it once: sbctl does not deduplicate and firmware key storage is small.
+
+**2. Install the signed boot chain to the ESP.**
+
+```bash
+cachyos-eac-install --dry-run   # review
+sudo cachyos-eac-install
+```
+
+It copies the CachyOS-signed systemd-boot, the CachyOS-signed kernel and the
+NixOS-built initrd to `EFI/cachyos-eac/`, verifies all signatures *after*
+copying, writes `loader/entries/cachyos-eac.conf`, and creates the "CachyOS EAC"
+firmware entry with `efibootmgr --create-only` (boot order unchanged). It never
+runs `sbctl sign`; if `sbctl list-files` already tracks those paths, remove them
+with `sbctl remove-file <path>` and re-run the installer.
+
+**3. Enable Secure Boot** in the firmware if it is still off.
+
+**4. Boot it.**
+
+```bash
+cachyos-eac-boot-once   # sets EFI BootNext, reboots once
+```
+
+or pick "CachyOS EAC" in the firmware boot menu. The next reboot after that goes
+back to your normal default entry.
+
+### Verify after booting the EAC entry
+
+```bash
+cachyos-eac-verify
+```
+
+It checks, and prints `[ OK ]`/`[FAIL]` for each:
+
+- `mokutil --sb-state` reports Secure Boot enabled;
+- a TPM 2.0 is present (`/sys/class/tpm/tpm0`);
+- `/sys/kernel/security/lockdown` shows `[integrity]`;
+- `/sys/kernel/security/lsm` contains `bpf`;
+- `/sys/module/module/parameters/sig_enforce` is `Y`;
+- `/proc/sys/kernel/kexec_load_disabled` is `1`;
+- `/proc/cmdline` contains `lockdown=integrity module.sig_enforce=1 iommu.passthrough=0`;
+- `uname -r` is `7.3.5-2-cachyos-eac`;
+- the kernel and the ESP's systemd-boot verify against the CachyOS EAC CA;
+- the CachyOS EAC CA is enrolled and no CachyOS-signed file is tracked by sbctl;
+- `/sys/kernel/iommu_groups` is populated.
+
+`eac-status` from `cachyos-settings` is not packaged for NixOS; this script is the
+closest equivalent, not the real thing.
+
+### The actual acceptance test, and what errors mean
+
+Launch Fortnite from the Epic Games Launcher (Proton beta). EAC v2 installs and
+starts its systemd service only while the game runs; there is no anti-cheat
+kernel module. Success means the game reaches the menu.
+
+| What you see | Likely missing requirement |
+| --- | --- |
+| Firmware refuses to boot with a Secure Boot violation | CachyOS EAC CA not in `db`, or sbctl re-signed the bootloader/kernel (it now has two signatures) |
+| Boots, but the game says the system is not supported | wrong entry: the EAC options are missing from the measured command line. Check `cat /proc/cmdline`, then boot via `cachyos-eac-boot-once` |
+| Kernel panic, root filesystem cannot be mounted | the EAC kernel was booted with an initrd built for another kernel; reinstall with `cachyos-eac-install` |
+| `dmesg` shows `module verification failed: signature and/or required key missing` | an unsigned or DKMS module; the EAC kernel only loads its own signed modules |
+| Game starts, EAC complains about the environment | IOMMU off in firmware or `iommu.passthrough` not 0; check `cachyos-eac-verify` |
+| `sbverify --list` shows two signatures | sbctl signed the CachyOS files; `sbctl remove-file` and reinstall |
+
+### Known limitations
+
+- **Epic's published key list does not name CachyOS.** The 2026-10-14 EAC v2 post
+  lists Canonical, Fedora, Universal Blue, Debian, openSUSE, SUSE, Rocky,
+  Microsoft and AlmaLinux. The 2026-12-02 Fortnite post says CachyOS was tested
+  successfully, which implies the list has been extended, but no updated list
+  naming CachyOS has been published. If Epic does not accept the CachyOS EAC CA,
+  nothing on the NixOS side can fix it: the kernel cannot be re-signed by you.
+- **Never tested end to end on NixOS.** This flake wires up a NixOS initrd and
+  boot chain around CachyOS' signed kernel; the kernel, modules and bootloader
+  are CachyOS' own, the initrd is not.
+- **No out-of-tree modules.** DKMS does not work: modules must be signed at
+  kernel build time. NVIDIA (`linux-cachyos-eac-nvidia-open`,
+  `linux-cachyos-eac-nvidia-580xx`), ZFS (`linux-cachyos-eac-zfs`) and r8125
+  exist as prebuilt CachyOS packages but are not wired up here. In-tree amdgpu is
+  fine. The module asserts if ZFS or `boot.extraModulePackages` are enabled.
+- **`linux-cachyos-eac-headers` is not used**, per the CachyOS wiki.
+- **The version is whatever CachyOS ships** (currently 7.3.5-2). Its module ABI
+  only matches that exact kernel.
+- **The NixOS specialisation entry is not EAC-valid**, only the CachyOS-signed
+  systemd-boot entry is.
+- **Shared ESP config.** The CachyOS systemd-boot reads the same
+  `loader/loader.conf` and `loader/entries/` as any other systemd-boot on that
+  ESP; the installer leaves an existing `loader.conf` alone.
+- **ESP space**: the kernel plus initrd need roughly 45 MiB.
+- **Secure Boot must be set up by you.** Enrolling keys changes TPM measurements;
+  see step 0.
+
+### Updating
+
+`update.py` tracks the three binary packages (`linux-cachyos-eac`,
+`systemd-boot-cachyos-signed`, `cachyos-eac-signing-key`) from the CachyOS mirror
+and pins version plus hash in `eac/version.json`; the daily auto-update workflow
+picks up new versions automatically. On failure it keeps the previous pins rather
+than writing an unverified version. `eac/kernel-config` is the config extracted
+from the shipped image and is only refreshed by hand; it is used for a handful of
+NixOS defaults, not for building anything.
+
+After an update, rebuild and reinstall the boot entry:
+
+```bash
+sudo nixos-rebuild switch --flake .#machine
+sudo cachyos-eac-install
+```
 
 ## How to use kernels
 
