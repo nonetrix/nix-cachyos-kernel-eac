@@ -1,3 +1,4 @@
+import datetime
 import functools
 import json
 import re
@@ -11,6 +12,9 @@ REPO = "https://github.com/CachyOS/linux-cachyos.git"
 PATCHES_REPO = "https://github.com/CachyOS/kernel-patches.git"
 ZFS_META_URL = "https://raw.githubusercontent.com/CachyOS/zfs/{commit}/META"
 ZFS_ARCHIVE_URL = "https://github.com/CachyOS/zfs/archive/{commit}.tar.gz"
+
+# Prebuilt, CachyOS-signed packages for the Easy Anti-Cheat boot entry.
+CACHYOS_MIRROR = "https://mirror.cachyos.org/repo/x86_64/cachyos/"
 
 
 @functools.lru_cache(None)
@@ -132,6 +136,98 @@ def get_zfs_version(commit: str) -> str:
     return version[1]
 
 
+def version_key(name: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"[0-9]+", name))
+
+
+@functools.lru_cache(None)
+def prefetch_sri(url: str) -> str:
+    return nix_sha256_to_sri(run_nix_prefetch_url(url))
+
+
+def update_eac_versions(current: Path) -> None:
+    """Track the prebuilt, CachyOS-signed packages used by linux-cachyos-eac.
+
+    These are binary repackaging sources, not kernel sources: they must never be
+    rebuilt or re-signed, or Easy Anti-Cheat stops accepting them.
+    """
+    output_file = current / "eac" / "version.json"
+    try:
+        previous = json.loads(output_file.read_text())
+    except (OSError, json.JSONDecodeError):
+        previous = {}
+
+    print("Updating linux-cachyos-eac binary packages")
+    try:
+        listing = requests.get(CACHYOS_MIRROR, timeout=300).text
+        hrefs = re.findall(r'href="([^"]+)"', listing)
+
+        def pick(pattern: str) -> str:
+            names = [name for name in hrefs if re.fullmatch(pattern, name)]
+            if not names:
+                raise RuntimeError(f"no package matching {pattern} in {CACHYOS_MIRROR}")
+            return max(names, key=version_key)
+
+        kernel_name = pick(r"linux-cachyos-eac-\d+\.\d+\.\d+-\d+-x86_64\.pkg\.tar\.zst")
+        boot_name = pick(r"systemd-boot-cachyos-signed-.+-x86_64\.pkg\.tar\.zst")
+        key_name = pick(r"cachyos-eac-signing-key-.+-any\.pkg\.tar\.zst")
+
+        kernel_match = re.fullmatch(
+            r"linux-cachyos-eac-(\d+\.\d+\.\d+)-(\d+)-x86_64\.pkg\.tar\.zst", kernel_name
+        )
+        boot_match = re.fullmatch(
+            r"systemd-boot-cachyos-signed-(.+)-(\d+)-x86_64\.pkg\.tar\.zst", boot_name
+        )
+        key_match = re.fullmatch(r"cachyos-eac-signing-key-(.+)-(\d+)-any\.pkg\.tar\.zst", key_name)
+        if not (kernel_match and boot_match and key_match):
+            raise RuntimeError("unexpected CachyOS EAC package names")
+
+        kernel_url = CACHYOS_MIRROR + kernel_name
+        boot_url = CACHYOS_MIRROR + boot_name
+        key_url = CACHYOS_MIRROR + key_name
+
+        data = {
+            "_comment": previous.get(
+                "_comment",
+                "Prebuilt Arch packages from the CachyOS binary repository. These are "
+                "CachyOS-signed; do not rebuild or re-sign them. Updated by update.py.",
+            ),
+            "checkedAt": datetime.date.today().isoformat(),
+            "kernel": {
+                "pkgver": kernel_match[1],
+                "pkgrel": kernel_match[2],
+                "pkgname": "linux-cachyos-eac",
+                "modDirVersion": f"{kernel_match[1]}-{kernel_match[2]}-cachyos-eac",
+                "url": kernel_url,
+                "hash": prefetch_sri(kernel_url),
+            },
+            "systemdBoot": {
+                "pkgver": f"{boot_match[1]}-{boot_match[2]}",
+                "pkgname": "systemd-boot-cachyos-signed",
+                "url": boot_url,
+                "hash": prefetch_sri(boot_url),
+            },
+            "signingKey": {
+                "pkgver": f"{key_match[1]}-{key_match[2]}",
+                "pkgname": "cachyos-eac-signing-key",
+                "url": key_url,
+                "hash": prefetch_sri(key_url),
+            },
+        }
+        print(
+            f"  kernel: {kernel_name} boot: {boot_name} key: {key_name}"
+        )
+    except Exception as error:
+        if output_file.exists():
+            print(f"  skipping EAC update, keeping pinned versions: {error}")
+            return
+        raise
+
+    with open(output_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+
+
 @functools.lru_cache(None)
 def get_zfs_hash(commit: str) -> str:
     url = ZFS_ARCHIVE_URL.format(commit=commit)
@@ -230,3 +326,5 @@ if __name__ == "__main__":
 
     with open(zfs_output_file, "w", encoding="utf-8") as f:
         json.dump(zfs_versions, f, indent=2, sort_keys=True)
+
+    update_eac_versions(current)
