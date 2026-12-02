@@ -2,7 +2,7 @@
 let
   bootEfi = "${packages.systemd-boot-cachyos-signed}/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed";
   caCrt = "${packages.cachyos-eac-signing-key}/usr/share/cachyos-eac/cachyos-eac-ca.crt";
-  caDer = "${packages.cachyos-eac-signing-key}/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der";
+  caDer = "${packages.cachyos-eac-signing-key}/usr/share/cachyos-eac/cachyos-eac-ca.der";
 
   mkScript =
     name: runtimeInputs: env: file:
