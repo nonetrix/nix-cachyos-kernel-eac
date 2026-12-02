@@ -81,6 +81,10 @@
 
         flake = {
           overlay = self.overlays.pinned;
+
+          # NixOS module for the prebuilt, CachyOS-signed EAC boot entry.
+          nixosModules.cachyos-eac = import ./eac/module.nix;
+
           overlays.default = final: prev: {
             cachyosKernels = import ./loadPackages.nix inputs prev;
           };
@@ -207,6 +211,35 @@
               cachyos-lts-lto = mkSystem "linuxPackages-cachyos-lts-lto";
               cachyos-bore = mkSystem "linuxPackages-cachyos-bore";
               cachyos-bore-lto = mkSystem "linuxPackages-cachyos-bore-lto";
+
+              # Prebuilt, CachyOS-signed EAC kernel as a separate boot entry.
+              cachyos-eac =
+                inputs.nixpkgs.lib.nixosSystem {
+                  system = "x86_64-linux";
+                  modules = [
+                    self.nixosModules.cachyos-eac
+                    (
+                      { ... }:
+                      {
+                        nixpkgs.overlays = [ self.overlays.pinned ];
+                        cachyos-eac.enable = true;
+
+                        boot.loader.systemd-boot.enable = true;
+                        boot.loader.efi.canTouchEfiVariables = true;
+
+                        fileSystems."/" = {
+                          device = "tmpfs";
+                          fsType = "tmpfs";
+                        };
+                        fileSystems."/boot" = {
+                          device = "/dev/vda1";
+                          fsType = "vfat";
+                        };
+                        system.stateVersion = lib.trivial.release;
+                      }
+                    )
+                  ];
+                };
             };
         };
       }
