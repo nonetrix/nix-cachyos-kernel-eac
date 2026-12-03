@@ -1,4 +1,6 @@
-# ⚠️ WARNING THIS IS AI SLOP DO NOT EXPECT STABILITY ⚠️
+# ⚠️ AI SLOP, AND NOW OUTDATED. DO NOT USE, USE [UPSTREAM](https://github.com/xddxdd/nix-cachyos-kernel) FOR KERNEL ⚠️
+
+That being said, some of the instructions for extracting EAC bits are *likely* still likely valid. If it can be done I might make a seperate project for EAC bits outside of the kernel with more human oversight on the code, that said no promise :-D
 
 ---
 
